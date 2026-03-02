@@ -1,0 +1,21 @@
+# Cloud Functions build artifacts and dependencies
+functions/lib/
+functions/node_modules/
+
+# Frontend dependencies
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.local
+
+# Firebase local files
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
+firestore-debug.log
+ui-debug.log
+pubsub-debug.log
+
+# General
+*.local
+.DS_Store

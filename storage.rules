@@ -1,0 +1,127 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // ─────────────────────────────────────────────
+    //  Helper functions
+    // ─────────────────────────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function currentUid() {
+      return request.auth.uid;
+    }
+
+    function callerRole() {
+      return request.auth.token.role;
+    }
+
+    function hasRole(role) {
+      return isSignedIn() && callerRole() == role;
+    }
+
+    function isAdmin() {
+      return hasRole('super_admin');
+    }
+
+    function isGovernmentOfficial() {
+      return hasRole('government_official') || isAdmin();
+    }
+
+    function isOwnerPath(uid) {
+      return isSignedIn() && currentUid() == uid;
+    }
+
+    function isImageOrPdf() {
+      return request.resource.contentType.matches('image/.*')
+          || request.resource.contentType == 'application/pdf';
+    }
+
+    function isImage() {
+      return request.resource.contentType.matches('image/.*');
+    }
+
+    // Max 10 MB
+    function isUnder10MB() {
+      return request.resource.size <= 10 * 1024 * 1024;
+    }
+
+    // Max 5 MB
+    function isUnder5MB() {
+      return request.resource.size <= 5 * 1024 * 1024;
+    }
+
+    // ─────────────────────────────────────────────
+    //  Permit ID documents: permits/{uid}/{permitId}/docs/{fileName}
+    // ─────────────────────────────────────────────
+    match /permits/{uid}/{permitId}/docs/{fileName} {
+      // The tourist who owns the permit, or a government official, may read.
+      allow read: if isOwnerPath(uid) || isGovernmentOfficial();
+
+      // Only the tourist can upload their own documents.
+      allow create, update: if isOwnerPath(uid)
+                             && isImageOrPdf()
+                             && isUnder10MB();
+
+      allow delete: if isOwnerPath(uid) || isAdmin();
+    }
+
+    // Generated QR code images written by Cloud Functions (admin SDK).
+    // Tourists and government officials may read the QR code.
+    match /permits/{uid}/{permitId}/qr/{fileName} {
+      allow read: if isOwnerPath(uid) || isGovernmentOfficial();
+      // Writes are performed exclusively by Cloud Functions using the admin SDK.
+      allow write: if false;
+    }
+
+    // ─────────────────────────────────────────────
+    //  Vendor assets: vendors/{vendorId}/assets/{fileName}
+    // ─────────────────────────────────────────────
+    match /vendors/{vendorId}/assets/{fileName} {
+      // Publicly readable so tourists can see hotel/transport images.
+      allow read: if isSignedIn();
+
+      // Vendors upload their own assets via custom claim vendorId check.
+      allow create, update: if isSignedIn()
+                             && request.auth.token.vendorId == vendorId
+                             && isImage()
+                             && isUnder5MB();
+
+      allow delete: if (isSignedIn() && request.auth.token.vendorId == vendorId)
+                    || isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  Content creator uploads: content/{uid}/{contentId}/{fileName}
+    // ─────────────────────────────────────────────
+    match /content/{uid}/{contentId}/{fileName} {
+      // Approved content is publicly readable; creators see their own.
+      // (Approval status is enforced at the Firestore layer; storage access
+      //  mirrors the same ownership rule for simplicity.)
+      allow read: if isSignedIn();
+
+      // Content creators upload images for their own posts.
+      allow create, update: if isOwnerPath(uid)
+                             && isImage()
+                             && isUnder10MB();
+
+      allow delete: if isOwnerPath(uid) || isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  User profile avatars: avatars/{uid}/{fileName}
+    // ─────────────────────────────────────────────
+    match /avatars/{uid}/{fileName} {
+      allow read: if isSignedIn();
+
+      allow create, update: if isOwnerPath(uid)
+                             && isImage()
+                             && isUnder5MB();
+
+      allow delete: if isOwnerPath(uid) || isAdmin();
+    }
+  }
+}

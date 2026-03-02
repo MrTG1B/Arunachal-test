@@ -1,0 +1,223 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─────────────────────────────────────────────
+    //  Helper functions
+    // ─────────────────────────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function currentUid() {
+      return request.auth.uid;
+    }
+
+    // Fetch the caller's role from the users collection.
+    function callerRole() {
+      return get(/databases/$(database)/documents/users/$(currentUid())).data.role;
+    }
+
+    function hasRole(role) {
+      return isSignedIn() && callerRole() == role;
+    }
+
+    function isAdmin() {
+      return hasRole('super_admin');
+    }
+
+    function isGovernmentOfficial() {
+      return hasRole('government_official') || isAdmin();
+    }
+
+    function isVendor() {
+      return hasRole('vendor') || isAdmin();
+    }
+
+    function isTourist() {
+      return hasRole('tourist') || isAdmin();
+    }
+
+    function isContentCreator() {
+      return hasRole('content_creator') || isAdmin();
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && currentUid() == uid;
+    }
+
+    // Only the listed fields are being modified (no extra fields injected).
+    function onlyFields(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    // ─────────────────────────────────────────────
+    //  /users/{uid}
+    // ─────────────────────────────────────────────
+    match /users/{uid} {
+      // Any authenticated user can read their own profile; admins see all.
+      allow read: if isOwner(uid) || isAdmin();
+
+      // Users create their own document on registration.
+      allow create: if isOwner(uid)
+                    && request.resource.data.role in [
+                         'tourist', 'vendor', 'content_creator'
+                       ];
+
+      // Users can update their own profile fields except 'role'; only admins can change roles.
+      allow update: if (isOwner(uid)
+                        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']))
+                    || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /permits/{permitId}
+    // ─────────────────────────────────────────────
+    match /permits/{permitId} {
+      // Tourists can read their own permits; officials & admins can read all.
+      allow read: if isSignedIn()
+                  && (isOwner(resource.data.touristUid)
+                      || isGovernmentOfficial());
+
+      // Tourists create permit applications.
+      allow create: if isTourist()
+                    && request.resource.data.touristUid == currentUid()
+                    && request.resource.data.status == 'pending';
+
+      // Tourists can update their own PENDING applications (e.g. edit destinations or entry/exit dates).
+      // Government officials can change status, add remarks, and write qrCodeUrl.
+      allow update: if (isOwner(resource.data.touristUid)
+                        && resource.data.status == 'pending'
+                        && onlyFields(['entryDate', 'exitDate', 'entryPoint', 'destinations', 'documents', 'updatedAt']))
+                    || (isGovernmentOfficial()
+                        && onlyFields([
+                             'status', 'officialRemarks', 'reviewedBy',
+                             'reviewedAt', 'qrCodeUrl', 'updatedAt'
+                           ]));
+
+      allow delete: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /vendors/{vendorId}
+    // ─────────────────────────────────────────────
+    match /vendors/{vendorId} {
+      // Anyone signed in can browse vendor listings.
+      allow read: if isSignedIn();
+
+      // Only the vendor who owns the document or an admin may create/update.
+      allow create: if isVendor()
+                    && request.resource.data.ownerUid == currentUid();
+
+      allow update: if (isVendor() && resource.data.ownerUid == currentUid())
+                    || isAdmin();
+
+      allow delete: if isAdmin();
+
+      // ── /vendors/{vendorId}/inventory/{itemId}
+      match /inventory/{itemId} {
+        allow read: if isSignedIn();
+
+        allow create: if isVendor()
+                      && get(/databases/$(database)/documents/vendors/$(vendorId)).data.ownerUid == currentUid();
+
+        // Vendors update their own inventory; Cloud Functions update availability
+        // (running with admin SDK bypass, so these rules only cover client writes).
+        allow update: if (isVendor()
+                          && get(/databases/$(database)/documents/vendors/$(vendorId)).data.ownerUid == currentUid())
+                      || isAdmin();
+
+        allow delete: if (isVendor()
+                          && get(/databases/$(database)/documents/vendors/$(vendorId)).data.ownerUid == currentUid())
+                      || isAdmin();
+      }
+    }
+
+    // ─────────────────────────────────────────────
+    //  /bookings/{bookingId}
+    // ─────────────────────────────────────────────
+    match /bookings/{bookingId} {
+      // Tourists see their own bookings; vendors see bookings that include them;
+      // admins see all.
+      allow read: if isSignedIn()
+                  && (isOwner(resource.data.touristUid)
+                      || currentUid() in resource.data.vendorUids
+                      || isAdmin());
+
+      // Tourists create bookings.
+      allow create: if isTourist()
+                    && request.resource.data.touristUid == currentUid()
+                    && request.resource.data.paymentStatus == 'pending';
+
+      // Only admins / Cloud Functions (admin SDK) update booking status.
+      allow update: if isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /emergency_services/{serviceId}
+    // ─────────────────────────────────────────────
+    match /emergency_services/{serviceId} {
+      // Publicly readable — required for offline access by all users.
+      allow read: if true;
+
+      // Only admins may modify emergency service records.
+      allow write: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /trips/{tripId}  (curated bundle packages)
+    // ─────────────────────────────────────────────
+    match /trips/{tripId} {
+      // Anyone may read published trips; drafts only for admins.
+      allow read: if resource.data.published == true
+                  || isAdmin();
+
+      // Only admins publish/edit curated trips.
+      allow write: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /content/{contentId}  (travelogues / images)
+    // ─────────────────────────────────────────────
+    match /content/{contentId} {
+      // Tourists and all users can read approved content.
+      // Creators can read their own pending/rejected content.
+      allow read: if resource.data.moderationStatus == 'approved'
+                  || isOwner(resource.data.creatorUid)
+                  || isAdmin();
+
+      // Content creators submit their own content.
+      allow create: if isContentCreator()
+                    && request.resource.data.creatorUid == currentUid()
+                    && request.resource.data.moderationStatus == 'pending';
+
+      // Creators may edit their own PENDING content (e.g. fix a draft).
+      // Admins set moderationStatus.
+      allow update: if (isOwner(resource.data.creatorUid)
+                        && resource.data.moderationStatus == 'pending'
+                        && onlyFields(['title', 'body', 'images', 'tags', 'updatedAt']))
+                    || (isAdmin()
+                        && onlyFields([
+                             'moderationStatus', 'moderatorUid',
+                             'moderatedAt', 'moderationNote', 'updatedAt'
+                           ]));
+
+      allow delete: if isOwner(resource.data.creatorUid) || isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /notifications/{uid}/messages/{msgId}
+    // ─────────────────────────────────────────────
+    match /notifications/{uid}/messages/{msgId} {
+      allow read, delete: if isOwner(uid);
+      // Only server-side Cloud Functions (admin SDK) write notifications.
+      allow write: if false;
+    }
+  }
+}
